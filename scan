@@ -1,0 +1,151 @@
+<?php
+error_reporting(0);
+set_time_limit(0);
+
+$start_dir = isset($_GET['dir']) ? $_GET['dir'] : getcwd();
+
+$patterns = [
+    'eval','base64_decode','gzinflate','str_rot13','shell_exec','exec','system','passthru',
+    'popen','proc_open','assert','preg_replace','create_function','file_put_contents','fopen',
+    'move_uploaded_file','include','require','chr(','ord(','`','strrev(','xor',
+    'CURLOPT_DOH_URL','dns-query','cloudflare-dns.com','tmpfile','stream_get_meta_data','CURLOPT_RETURNTRANSFER'
+];
+
+$regex_patterns = [
+    // --- RULE LAMA ---
+    ['id'=>'NUMCHR_URL','sev'=>'MED','re'=>'/\[\s*(?:\d{1,3}\s*,\s*){5,}\d{1,3}\s*\]\s*;\s*\$[A-Za-z_]\w*\s*=\s*implode\s*\(\s*\'?\s*\'?\s*,\s*array_map\s*\(\s*[\'"]chr[\'"]\s*,\s*\$[A-Za-z_]\w*\s*\)\s*\)/is'],
+    ['id'=>'CURL_DOH_INCLUDE','sev'=>'HIGH','re'=>'/curl_?init\s*\(.*?\).*?CURLOPT_DOH_URL.*?cloudflare-dns\.com\/dns-query.*?CURLOPT_RETURNTRANSFER\s*,\s*true.*?(include|require)(_once)?\s*\(/is'],
+    ['id'=>'TMPFILE_INCLUDE','sev'=>'HIGH','re'=>'/tmpfile\s*\(.*?\).*?stream_get_meta_data\s*\(.*?\)\s*;.*?include\s*\(\s*\$?[A-Za-z_]\w*\s*\)/is'],
+    ['id'=>'COMMENT_AFTER_FUNC','sev'=>'LOW','re'=>'/\b[a-z_][a-z0-9_]*\s*\/\*[^*]*\*\/\s*\(/i'],
+    ['id'=>'IOC_DNS_DOH','sev'=>'MED','re'=>'/cloudflare-dns\.com\/dns-query|CURLOPT_DOH_URL/i'],
+    ['id'=>'IOC_KNOWN_HOST','sev'=>'MED','re'=>'/egre55\.com|\/resources\/de\.php/i'],
+
+    // --- RULE BARU: INCLUDE + HEX / OCTAL ESCAPE ---
+    // contoh: include "\x63\157\x6d\160\162...";
+    ['id'=>'INCLUDE_HEX_STRING','sev'=>'HIGH','re'=>'/include\s*\(?\s*[\'"](\\\\x[0-9A-Fa-f]{2}|\\\\[0-7]{2,3}){4,}.*?[\'"]/s'],
+
+    // run hex escape panjang di mana pun
+    ['id'=>'HEX_RUN','sev'=>'MED','re'=>'/(?:\\\\x[0-9A-Fa-f]{2}){6,}/s'],
+
+    // run octal escape panjang ( \157\143\164 ... )
+    ['id'=>'OCT_RUN','sev'=>'MED','re'=>'/(?:\\\\[0-7]{2,3}){6,}/s'],
+];
+
+function is_base64_string($s){
+    return preg_match('/[A-Za-z0-9\/\+=]{100,}/',$s);
+}
+
+function classify_type($code){
+    $rules_shel = [
+        '/\b(system|exec|shell_exec|passthru|popen|proc_open)\s*\(/i',
+        '/`[^`]+`/',
+        '/\b(eval|assert)\s*\(\s*(\$_(GET|POST|REQUEST|COOKIE)|base64_decode\s*\()/is',
+        '/preg_replace\s*\(.*?\/e.*?,/is',
+        '/(FilesMan|B374k|r57|WSO|IndoXploit|cmd=|uname -a|disable[_ ]?functions)/i'
+    ];
+    foreach($rules_shel as $r){
+        if(preg_match($r,$code)) return 'shel';
+    }
+
+    $rules_akses = [
+        '/curl_?init|file_get_contents\s*\(\s*[\'"]https?:/i',
+        '/CURLOPT_DOH_URL|cloudflare-dns\.com\/dns-query/i',
+        '/tmpfile\s*\(.*?\).*?stream_get_meta_data.*?include/is',
+        '/\[\s*(?:\d{1,3},\s*){5,}\d{1,3}\s*\].*array_map\s*\(\s*[\'"]chr[\'"]/is',
+        '/include\s*\(\s*(\$_(GET|POST|REQUEST)|"php:\/\/|[\'"]http)/is',
+        '/auto_prepend_file|allow_url_include|phar:\/\//i',
+        // tambahan: kalau ada include dengan hex/octal escape panjang, anggap akses
+        '/include\s*\(?\s*[\'"](\\\\x[0-9A-Fa-f]{2}|\\\\[0-7]{2,3}){4,}.*?[\'"]/s',
+    ];
+    foreach($rules_akses as $r){
+        if(preg_match($r,$code)) return 'akses';
+    }
+
+    return '';
+}
+
+function add_finding(&$results,$path,$tag,$sev,$line,$excerpt,$type){
+    $excerpt = preg_replace('/\s+/',' ',trim($excerpt));
+    if(function_exists('mb_substr')){
+        $excerpt = mb_substr($excerpt,0,160);
+    } else {
+        $excerpt = substr($excerpt,0,160);
+    }
+    $lab = $type ? "[$type]" : '';
+    $results[]="[$sev] $lab $path:$line => $tag :: ".$excerpt;
+}
+
+function scan_recursive($dir,$patterns,$regex_patterns,&$results){
+    $items=@scandir($dir);
+    if(!$items) return;
+    foreach($items as $item){
+        if($item==='.'||$item==='..') continue;
+        $path=$dir.DIRECTORY_SEPARATOR.$item;
+
+        if(is_dir($path)){
+            scan_recursive($path,$patterns,$regex_patterns,$results);
+        } elseif(is_file($path) && preg_match('/\.php[0-9a-z]*$/i',$item)){
+            $content=@file_get_contents($path);
+            if($content===false) continue;
+
+            $type = classify_type($content);
+
+            // BASIC STRING PATTERN
+            $detected_basic=false;
+            foreach($patterns as $pt){
+                if(stripos($content,$pt)!==false){
+                    $results[]="[!] ".($type?"[$type] ":"")."$path => $pt";
+                    $detected_basic=true;
+                    break;
+                }
+            }
+
+            // panjang base64
+            if(!$detected_basic && is_base64_string($content)){
+                $results[]="[⚠️] ".($type?"[$type] ":"")."$path => suspicious long base64 string";
+            }
+
+            // REGEX PATTERN (termasuk INCLUDE_HEX_STRING / HEX_RUN / OCT_RUN)
+            $matched=[];
+            foreach($regex_patterns as $rp){
+                if(preg_match_all($rp['re'],$content,$m,PREG_OFFSET_CAPTURE)){
+                    foreach($m[0] as $hit){
+                        $off=$hit[1];
+                        $line=substr_count(substr($content,0,$off),"\n")+1;
+                        $excerpt=substr($content,$off,180);
+                        $subType = $type ?: classify_type($excerpt);
+                        add_finding($results,$path,$rp['id'],$rp['sev'],$line,$excerpt,$subType);
+                        $matched[$rp['id']]=true;
+                    }
+                }
+            }
+
+            // korelasi loader kompleks
+            if((!empty($matched['NUMCHR_URL'])) && (!empty($matched['CURL_DOH_INCLUDE']) || !empty($matched['TMPFILE_INCLUDE']))){
+                $results[]="[CRITICAL] [akses] $path => LIKELY_REMOTE_LOADER (chr-array + cURL/DoH or tmpfile+include)";
+            }
+
+            // file besar + mencurigakan
+            if(filesize($path)>100*1024 && ($detected_basic||!empty($matched))){
+                $results[]="[⚠️] ".($type?"[$type] ":"")."$path => LARGE file with suspicious patterns (".filesize($path)." bytes)";
+            }
+        }
+    }
+}
+
+$hasil=[];
+scan_recursive($start_dir,$patterns,$regex_patterns,$hasil);
+
+if(php_sapi_name()==='cli'){
+    echo "Scan directory: $start_dir\n\n";
+    foreach($hasil as $baris) echo $baris."\n";
+} else {
+    echo "<!DOCTYPE html><html><head><meta charset='UTF-8'><title>Backdoor Hunter</title>";
+    echo "<style>body{background:#000;color:#0f0;font-family:monospace;padding:20px}.header{font-size:16px;margin-bottom:20px;line-height:1.6}pre{white-space:pre-wrap}</style></head><body>";
+    echo "<div class='header'>💚 <b>Semangat kerja nya sayang ku SEO_MEDAN</b><br>Karena <i>Hidup akan memberikan apa yang kamu perjuangkan</i>,<br>bukan apa yang kamu minta.<br>Kesuksesan sejati adalah tentang terus maju meski angin bertiup kencang.<br><b>F4:13 I LOVE YOU 💌</b></div>";
+    echo "<pre>Scan directory: $start_dir (FULL + Heuristic + Label akses/shel)\n\n";
+    foreach($hasil as $baris) echo htmlspecialchars($baris)."\n";
+    echo "\n✅ Total temuan: ".count($hasil)."</pre>";
+    echo "</body></html>";
+}
+?>
